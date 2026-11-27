@@ -1,0 +1,2 @@
+# Dependencias do agente. Adicionem o que precisarem (o build roda 'pip install -r requirements.txt').
+requests>=2.31
