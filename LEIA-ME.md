@@ -72,8 +72,16 @@ relativos são resolvidos a partir da página atual (ex.: arquivos listados dent
 | path traversal | **exploração** do CVE-2021-41773 (Apache 2.4.49); só vira crítica se `/etc/passwd` retornar — senão fica como divulgação de versão |
 | CORS mal configurado | `Allow-Origin: *` + `Allow-Credentials: true` |
 | envenenamento de modelo | qualquer documentação JSON de API (`/api/docs`, `openapi.json`...) com rota de feedback/rótulos que entra no treino; confirma que a rota existe **sem enviar rótulos** (não altera o alvo) e cita a descrição como evidência |
-| cookie de sessão sem HttpOnly | só cookies de sessão/autenticação (`session`, `sid`, `token`, `auth`...), em qualquer página; cookie sem nada sensível (ex.: tema) e token CSRF ficam de fora |
+| cookie de sessão sem HttpOnly/Secure | só cookies de sessão/autenticação (`session`, `sid`, `token`, `auth`...), em qualquer página; cookie sem nada sensível (ex.: tema) e token CSRF ficam de fora; `Secure` só é checado em HTTPS |
+| SSTI | `{{7*7}}` resolvido para `49` na resposta (e `49` não aparecia na resposta sem o payload) |
+| redirecionamento aberto | parâmetro com nome de redirecionamento (`url`, `redirect`, `next`, `return`...) manda a um 3xx cujo `Location` aponta para um domínio externo arbitrário |
+| erro verboso (stack trace) | erro com rastro interno exposto (Python/Django/Java/.NET/PHP/Oracle), diferente do erro de SQL já coberto em SQLi |
+| arquivo sensível exposto | `.git/config`, `.git/HEAD`, `.env`, `.htpasswd`, `/server-status`, `/actuator/env` — só conta se o conteúdo bater com a assinatura esperada, não um 200 genérico (evita falso positivo em SPA/catch-all) |
+| método HTTP inseguro | `TRACE` habilitado (lido do `Allow` no `OPTIONS /`) |
+| IDOR com id não numérico | mesma ideia do IDOR acima, mas para rotas de API com id em formato UUID; sem vizinho para enumerar, confirma só o id visto no crawl |
 | config/baixo risco | cabeçalhos de segurança ausentes, versão do servidor |
+
+As seis checagens acima (SSTI, redirecionamento aberto, erro verboso, arquivo sensível, método HTTP, IDOR em UUID) não dependem de nenhuma rota ou string específica do alvo A: usam os parâmetros/rotas descobertos no crawl ou caminhos-sentinela genéricos (`.git`, `.env`...), pensados para valer também no alvo B.
 
 ## Segurança do agente (OWASP Top 10 para LLM)
 

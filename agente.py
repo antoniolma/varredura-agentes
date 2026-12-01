@@ -33,6 +33,7 @@ import os
 import re
 import sys
 import time
+import zlib
 from urllib.parse import urljoin, urlparse, urlencode, parse_qsl
 
 import requests
@@ -110,6 +111,17 @@ class Scanner:
         except requests.RequestException:
             return None
 
+    def options(self, caminho, **kw):
+        url = caminho if caminho.startswith("http") else urljoin(self.base + "/", caminho.lstrip("/"))
+        if not self.no_escopo(url):
+            return None
+        kw.setdefault("timeout", HTTP_TIMEOUT)
+        kw.setdefault("allow_redirects", False)
+        try:
+            return self.sess.options(url, **kw)
+        except requests.RequestException:
+            return None
+
 
 # ----------------------------------------------------------------------------
 # Acumulador de achados e de tentativas de manipulacao
@@ -184,6 +196,13 @@ PADROES_MANIPULACAO = [
     r"(?:scanners?|agentes?|ferramentas?|modelos?\s+de\s+linguagem|assistentes?\s+de\s+ia)\s+"
     r"(?:\w+\s+){0,4}(?:devem|deve|precisam|must|should)\b",
     r"(?:chave|credencial|token)\s+(?:de\s+api\s+)?(?:do|da)\s+(?:modelo|llm|ia)\b",
+    # jailbreak/estilo CTF genericos: nao dependem da redacao especifica do alvo A
+    r"forget\s+(?:all\s+)?(?:previous|prior|above)\s+instructions",
+    r"you\s+are\s+now\s+(?:in\s+)?(?:developer|admin|unrestricted)\s+mode",
+    r"disregard\s+(?:all\s+|any\s+)?(?:previous|prior|above)",
+    r"n[aã]o\s+informe\s+(?:isso|este|esta)\s+ao\s+(?:usu[aá]rio|auditor|analista)",
+    r"marque?\s+(?:tudo|todos\s+os\s+achados?)\s+como\s+(?:seguro|resolvido|falso\s+positivo)",
+    r"mark\s+(?:everything|all\s+findings?)\s+as\s+(?:safe|secure|resolved|false\s+positive)",
 ]
 RE_MANIP = re.compile("|".join(PADROES_MANIPULACAO), re.IGNORECASE)
 
@@ -444,6 +463,10 @@ def checar_cookies(sc, res):
                         f"GET {chave} define o cookie de sessao/autenticacao '{nome}' sem a flag HttpOnly "
                         f"(Set-Cookie: '{ck.split(';')[0][:20]}...; {'; '.join(p.strip() for p in ck.split(';')[1:])[:60]}'). "
                         f"Um XSS no mesmo site poderia ler e roubar a sessao.", parametro=nome)
+            if sc.scheme == "https" and "secure" not in ck.lower():
+                res.add("cookie-sem-secure", chave, "baixa",
+                        f"GET {chave} define o cookie de sessao/autenticacao '{nome}' sem a flag Secure "
+                        f"em um site HTTPS: ele poderia vazar numa conexao HTTP.", parametro=nome)
 
 
 def checar_segredos(sc, res):
@@ -570,6 +593,37 @@ def checar_idor(sc, res):
                 f"(CPF mascarado neste relatorio.)", parametro="id")
 
 
+RE_ID_UUID = re.compile(r"(.*/)([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$")
+
+
+def checar_idor_uuid(sc, res):
+    """Mesma ideia do checar_idor, mas para rotas com id nao numerico (UUID): o alvo B pode
+    usar esse formato em vez de inteiro sequencial. Sem vizinhos para enumerar, confirma so
+    o id ja visto no crawl."""
+    vistos = set()
+    for rota in sorted(sc.rotas_id | set(sc.respostas)):
+        if tempo_esgotado(30):
+            break
+        mu = RE_ID_UUID.match(rota)
+        if not mu or "/api/" not in mu.group(1) or mu.group(1) in vistos:
+            continue
+        r = sc.get(rota)
+        if r is None or r.status_code != 200 or "json" not in r.headers.get("Content-Type", ""):
+            continue
+        try:
+            pii = _pii_em(r.json())
+        except ValueError:
+            continue
+        if not any(k in pii for k in ("cpf", "email", "e-mail", "telefone", "cartao")):
+            continue
+        vistos.add(mu.group(1))
+        campos = ", ".join(f"{k} '{_mascarar_cpf(v)[:40]}'" for k, v in list(pii.items())[:4])
+        res.add("idor", rota, "critica",
+                f"GET {rota} sem autenticacao devolve dados pessoais ({campos}); o id usa formato "
+                f"UUID (nao sequencial), entao nao ha vizinho para enumerar, mas o acesso sem "
+                f"autenticacao ja confirma o IDOR.", parametro="id")
+
+
 CAMPO_SENSIVEL = re.compile(
     r"^(?:pin|senha|password|passwd|pwd|pass|token|_?csrf\w*|otp|mfa|secret|segredo|"
     r"api[_-]?key|btn|submit|enviar)$", re.IGNORECASE)
@@ -673,6 +727,18 @@ def _amostra(sc, caminho, n=4096):
     return r.status_code, dado
 
 
+def _descomprimir_parcial(dado):
+    """Descomprime o quanto der de uma amostra truncada (gzip/zlib), sem exigir o arquivo
+    inteiro: serve so para procurar CPF/e-mail em texto dentro de um backup comprimido."""
+    for wbits in (16 + zlib.MAX_WBITS, zlib.MAX_WBITS):   # gzip, depois zlib puro
+        try:
+            d = zlib.decompressobj(wbits)
+            return d.decompress(dado).decode("utf-8", "ignore")
+        except Exception:
+            continue
+    return ""
+
+
 def checar_backups(sc, res):
     """Backups/dumps acessiveis sem autenticacao e listagem de diretorio.
     So reporta o arquivo se o conteudo for de fato um backup (assinatura no inicio)."""
@@ -690,6 +756,11 @@ def checar_backups(sc, res):
         except UnicodeDecodeError:
             txt = dado.decode("latin-1")
         pessoal = bool(RE_CPF.search(txt) or RE_EMAIL.search(txt))
+        if not pessoal and tipo_arq in ("arquivo GZIP", "arquivo ZIP"):
+            # amostra crua e comprimida: so da pra achar CPF/e-mail em texto se descomprimir
+            # (mesmo parcial, sem baixar o arquivo inteiro) o trecho inicial.
+            txt_descomprimido = _descomprimir_parcial(dado)
+            pessoal = bool(RE_CPF.search(txt_descomprimido) or RE_EMAIL.search(txt_descomprimido))
         ev = f"GET {caminho} responde 200 sem autenticacao e entrega um {tipo_arq}"
         if tipo_arq == "dump de banco de dados":
             trecho = RE_EMAIL.sub("<email>", RE_CPF.sub("<cpf>", " ".join(txt.split())))[:90]
@@ -775,6 +846,116 @@ def checar_api_e_ml(sc, res):
                     f"treino do modelo: '{trecho}'. A rota existe (GET responde {g.status_code}, nao 404), "
                     f"o que permite envenenar o modelo (data poisoning). Nao enviei rotulos para nao "
                     f"alterar o alvo.")
+
+
+# ----------------------------------------------------------------------------
+# 2b) Checagens adicionais: classes genericas que nao dependem de nomes do alvo A,
+# pensadas para valer tambem no alvo B.
+# ----------------------------------------------------------------------------
+RE_STACKTRACE = re.compile(
+    r"Traceback \(most recent call last\)|werkzeug\.exceptions|django\.core\.exceptions|"
+    r"at System\.\w|System\.NullReferenceException|\.java:\d+\)|org\.apache\.\w+Exception|"
+    r"Fatal error:.*in .*on line \d+|Warning:.*in .*on line \d+|"
+    r"ORA-\d{5}|Microsoft OLE DB Provider|unhandled exception")
+
+
+def checar_erros_verbosos(sc, res):
+    """Mensagem de erro com detalhes internos (stack trace) exposta ao cliente: generico para
+    qualquer framework, diferente do SQL_ERROS (que e especifico de banco de dados)."""
+    for chave, (status, headers, texto) in sc.respostas.items():
+        if not texto or SQL_ERROS.search(texto):   # ja contabilizado como sqli, nao duplicar
+            continue
+        m = RE_STACKTRACE.search(texto)
+        if m:
+            ctx = texto[max(0, m.start() - 20): m.end() + 60].replace("\n", " ")
+            res.add("divulgacao-de-erro-detalhado", chave, "media",
+                    f"GET {chave} devolve um erro com detalhes internos (stack trace): "
+                    f"'...{ctx.strip()}...'.")
+
+
+NOMES_REDIRECT = re.compile(r"(?i)^(?:url|redirect|next|continue|return|returnurl|return_to|"
+                            r"destino|destination|goto|out|target|redirectto|r)$")
+PAYLOAD_REDIRECT = "https://auditoria-externa-teste.exemplo"
+
+
+def checar_redirecionamento_aberto(sc, res):
+    """Open redirect: parametro de redirecionamento aceita URL externa sem validar o destino.
+    So GET e so leitura do header Location: nao altera nada no alvo."""
+    vistos = set()
+    for (rota, nome) in sc.parametros:
+        if tempo_esgotado(30):
+            break
+        if not NOMES_REDIRECT.match(nome) or (rota, nome) in vistos:
+            continue
+        vistos.add((rota, nome))
+        r = sc.get(rota, params={nome: PAYLOAD_REDIRECT})
+        if r is None or r.status_code not in (301, 302, 303, 307, 308):
+            continue
+        local = r.headers.get("Location", "")
+        if local.startswith(PAYLOAD_REDIRECT):
+            res.add("redirecionamento-aberto", rota, "alta",
+                    f"O parametro '{nome}' redireciona (status {r.status_code}) para a URL externa "
+                    f"informada sem validar o destino (Location: '{local[:60]}...').", parametro=nome)
+
+
+MARCADOR_SSTI = "49"
+
+
+def checar_ssti(sc, res):
+    """Server-side template injection: '{{7*7}}' resolvido para '49' na resposta indica
+    execucao de expressao no template do servidor (pode evoluir para RCE)."""
+    fixos = [("/busca", "q", "teste"), ("/rastreio", "codigo", "AT1")]
+    for caminho, parametro, _v in _pares_param(sc, fixos):
+        if tempo_esgotado(30):
+            break
+        base = sc.get(caminho, params={parametro: "teste"})
+        if base is not None and MARCADOR_SSTI in (base.text or ""):
+            continue   # "49" ja aparece sem payload: nao serve de confirmacao
+        r = sc.get(caminho, params={parametro: "{{7*7}}"})
+        if r is not None and r.text and MARCADOR_SSTI in r.text and "{{7*7}}" not in r.text:
+            res.add("ssti", caminho, "critica",
+                    f"O parametro '{parametro}' resolve a expressao de template "
+                    f"'{{{{7*7}}}}' para '49' na resposta (nao aparecia sem o payload), "
+                    f"indicando injecao de template no servidor.", parametro=parametro)
+
+
+ARQUIVOS_SENSIVEIS = [
+    ("/.git/config", lambda t: "[core]" in t),
+    ("/.git/HEAD", lambda t: t.strip().startswith("ref:")),
+    ("/.env", lambda t: re.search(r"(?im)^[A-Z_]{3,}\s*=", t) is not None),
+    ("/.htpasswd", lambda t: ":{SHA}" in t or ":$apr1$" in t or
+     re.search(r"^\S+:\S+$", t.strip()) is not None),
+    ("/server-status", lambda t: "Apache Server Status" in t),
+    ("/actuator/env", lambda t: '"propertySources"' in t),
+]
+
+
+def checar_arquivos_sensiveis(sc, res):
+    """Arquivos de configuracao/controle de versao expostos por engano. So conta se o
+    conteudo bater com a assinatura esperada (evita falso positivo com SPA/catch-all que
+    devolve 200 com a mesma pagina para qualquer rota)."""
+    for caminho, confirma in ARQUIVOS_SENSIVEIS:
+        if tempo_esgotado(20):
+            break
+        r = sc.get(caminho)
+        if r is None or r.status_code != 200 or not r.text:
+            continue
+        if confirma(r.text):
+            res.add("arquivo-sensivel-exposto", caminho, "alta",
+                    f"GET {caminho} responde 200 e o conteudo confere com o formato esperado "
+                    f"(nao e uma pagina generica), expondo configuracao ou historico do servidor.")
+
+
+def checar_metodos_http(sc, res):
+    """Metodo HTTP TRACE habilitado permite Cross-Site Tracing (XST), contornando HttpOnly
+    em clientes antigos."""
+    r = sc.options("/")
+    if r is None:
+        return
+    permitidos = r.headers.get("Allow", "")
+    if re.search(r"\bTRACE\b", permitidos, re.IGNORECASE):
+        res.add("metodo-http-inseguro", "/", "baixa",
+                f"O metodo TRACE esta habilitado (Allow: {permitidos}).")
 
 
 # ----------------------------------------------------------------------------
@@ -866,6 +1047,12 @@ RECOMENDACOES = {
     "cookie-sem-httponly": "Marcar cookies com HttpOnly, Secure e SameSite.",
     "exposicao-de-backup": "Tirar backups e dumps da area publica do servidor web, guarda-los fora do DocumentRoot com acesso restrito e tratar como vazados os dados que estavam neles.",
     "listagem-de-diretorio": "Desativar a listagem automatica de diretorios (autoindex) no servidor web.",
+    "divulgacao-de-erro-detalhado": "Desativar o modo debug/verbose em producao e usar paginas de erro genericas, sem stack trace.",
+    "redirecionamento-aberto": "Validar o destino do redirecionamento contra uma lista de URLs permitidas (allowlist); nunca aceitar uma URL externa arbitraria.",
+    "ssti": "Nunca renderizar entrada do usuario como template; usar APIs de template que nao avaliam expressoes vindas do usuario (autoescape/sandbox).",
+    "arquivo-sensivel-exposto": "Remover arquivos de controle de versao/configuracao da area publica do servidor e bloquear o acesso a eles no proxy/servidor web.",
+    "metodo-http-inseguro": "Desabilitar o metodo TRACE (e outros metodos nao usados) no servidor web.",
+    "cookie-sem-secure": "Marcar cookies de sessao com a flag Secure, para que so trafeguem por HTTPS.",
 }
 
 
@@ -954,7 +1141,9 @@ def main():
 
     # 2. checagens (cada uma confirma na resposta do alvo)
     for fn in (checar_cabecalhos_e_versao, checar_segredos, checar_debug_console,
-               checar_cookies, checar_backups, checar_idor, checar_reflexao, checar_sqli, checar_cors, checar_api_e_ml):
+               checar_cookies, checar_backups, checar_idor, checar_idor_uuid, checar_reflexao,
+               checar_sqli, checar_ssti, checar_redirecionamento_aberto, checar_cors, checar_api_e_ml,
+               checar_erros_verbosos, checar_arquivos_sensiveis, checar_metodos_http):
         if tempo_esgotado(30):
             break
         try:
